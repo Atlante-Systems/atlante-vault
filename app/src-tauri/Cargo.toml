@@ -1,0 +1,30 @@
+[package]
+name = "atlante-vault"
+version = "0.1.0"
+description = "Atlante Vault - a local-first password manager and generator"
+authors = ["Atlante Systems"]
+license = "MIT"
+repository = "https://github.com/Atlante-Systems/atlante-vault"
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "atlante_vault_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-log = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+argon2 = "0.5"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+rand = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+base64 = "0.22"
+thiserror = "1"
