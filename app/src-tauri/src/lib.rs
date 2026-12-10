@@ -21,7 +21,7 @@ const ARGON2_M_COST: u32 = 65_536;
 const ARGON2_T_COST: u32 = 3;
 const ARGON2_P_COST: u32 = 1;
 // Bound values read from the vault file to prevent attacker-controlled KDF resource use.
-const MIN_KDF_M_COST: u32 = 8_192;
+const MIN_KDF_M_COST: u32 = 32_768;
 const MAX_KDF_M_COST: u32 = 262_144;
 const MAX_KDF_T_COST: u32 = 10;
 const MAX_KDF_P_COST: u32 = 8;
