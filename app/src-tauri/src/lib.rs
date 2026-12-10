@@ -8,20 +8,23 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 use zeroize::Zeroizing;
 
 const VAULT_FILE_NAME: &str = "vault.enc";
 const SALT_LEN: usize = 16;
-const NONCE_LEN: usize = 24; // XChaCha20-Poly1305
+const NONCE_LEN: usize = 24;
 const KEY_LEN: usize = 32;
-
-// Argon2id parameters: moderate-hard for desktop, safe default.
-const ARGON2_M_COST: u32 = 65_536; // 64 MiB
+const ARGON2_M_COST: u32 = 65_536;
 const ARGON2_T_COST: u32 = 3;
 const ARGON2_P_COST: u32 = 1;
+// Bound values read from the vault file to prevent attacker-controlled KDF resource use.
+const MIN_KDF_M_COST: u32 = 8_192;
+const MAX_KDF_M_COST: u32 = 262_144;
+const MAX_KDF_T_COST: u32 = 10;
+const MAX_KDF_P_COST: u32 = 8;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -85,18 +88,10 @@ struct VaultFile {
     cipher: CipherParams,
 }
 
+#[derive(Default)]
 struct VaultSession {
     key: Option<Zeroizing<[u8; KEY_LEN]>>,
     data: Option<VaultData>,
-}
-
-impl Default for VaultSession {
-    fn default() -> Self {
-        Self {
-            key: None,
-            data: None,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -153,7 +148,18 @@ fn vault_path(app: &AppHandle) -> VResult<PathBuf> {
     Ok(dir.join(VAULT_FILE_NAME))
 }
 
+fn validate_kdf_params(m_cost: u32, t_cost: u32, p_cost: u32) -> VResult<()> {
+    if !(MIN_KDF_M_COST..=MAX_KDF_M_COST).contains(&m_cost)
+        || !(1..=MAX_KDF_T_COST).contains(&t_cost)
+        || !(1..=MAX_KDF_P_COST).contains(&p_cost)
+    {
+        return Err(VaultError::Data("Vault KDF parameters are outside supported limits".into()));
+    }
+    Ok(())
+}
+
 fn derive_key(password: &str, salt: &[u8], m_cost: u32, t_cost: u32, p_cost: u32) -> VResult<Zeroizing<[u8; KEY_LEN]>> {
+    validate_kdf_params(m_cost, t_cost, p_cost)?;
     let params = Params::new(m_cost, t_cost, p_cost, Some(KEY_LEN))
         .map_err(|e| VaultError::Crypto(format!("Invalid KDF params: {e}")))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -164,7 +170,9 @@ fn derive_key(password: &str, salt: &[u8], m_cost: u32, t_cost: u32, p_cost: u32
     Ok(key)
 }
 
-fn encrypt_vault(data: &VaultData, password: &str) -> VResult<VaultFile> {
+// Return the derived key with the envelope so callers can retain it for the session,
+// rather than paying for another expensive Argon2id derivation.
+fn encrypt_vault(data: &VaultData, password: &str) -> VResult<(VaultFile, Zeroizing<[u8; KEY_LEN]>)> {
     let mut salt = [0u8; SALT_LEN];
     let mut nonce_bytes = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut salt);
@@ -172,90 +180,65 @@ fn encrypt_vault(data: &VaultData, password: &str) -> VResult<VaultFile> {
 
     let key = derive_key(password, &salt, ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST)?;
     let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key.as_ref()));
-    let nonce = XNonce::from_slice(&nonce_bytes);
-
     let plaintext = serde_json::to_vec(data)
         .map_err(|e| VaultError::Data(format!("Serialization failed: {e}")))?;
-
-    // Bind the envelope header as AAD so metadata can't be swapped silently.
-    let aad = b"atlante-vault-v1";
     let ciphertext = cipher
-        .encrypt(
-            nonce,
-            Payload {
-                msg: &plaintext,
-                aad,
-            },
-        )
+        .encrypt(XNonce::from_slice(&nonce_bytes), Payload { msg: &plaintext, aad: b"atlante-vault-v1" })
         .map_err(|_| VaultError::Crypto("Encryption failed".to_string()))?;
 
-    Ok(VaultFile {
+    let file = VaultFile {
         version: 1,
         kdf: KdfParams {
-            alg: "argon2id".to_string(),
+            alg: "argon2id".into(),
             salt: B64.encode(salt),
             m_cost: ARGON2_M_COST,
             t_cost: ARGON2_T_COST,
             p_cost: ARGON2_P_COST,
         },
         cipher: CipherParams {
-            alg: "xchacha20-poly1305".to_string(),
+            alg: "xchacha20-poly1305".into(),
             nonce: B64.encode(nonce_bytes),
             ciphertext: B64.encode(ciphertext),
         },
-    })
+    };
+    Ok((file, key))
 }
 
-fn decrypt_vault(file: &VaultFile, password: &str) -> VResult<VaultData> {
+// Return the key used to authenticate/decrypt the file along with the parsed data.
+fn decrypt_vault(file: &VaultFile, password: &str) -> VResult<(VaultData, Zeroizing<[u8; KEY_LEN]>)> {
     if file.kdf.alg != "argon2id" || file.cipher.alg != "xchacha20-poly1305" {
-        return Err(VaultError::Data("Unsupported vault format".to_string()));
+        return Err(VaultError::Data("Unsupported vault format".into()));
     }
-    let salt = B64
-        .decode(&file.kdf.salt)
+    let salt = B64.decode(&file.kdf.salt)
         .map_err(|e| VaultError::Data(format!("Invalid salt: {e}")))?;
-    let nonce_bytes = B64
-        .decode(&file.cipher.nonce)
+    let nonce_bytes = B64.decode(&file.cipher.nonce)
         .map_err(|e| VaultError::Data(format!("Invalid nonce: {e}")))?;
-    let ciphertext = B64
-        .decode(&file.cipher.ciphertext)
+    let ciphertext = B64.decode(&file.cipher.ciphertext)
         .map_err(|e| VaultError::Data(format!("Invalid ciphertext: {e}")))?;
-
-    if nonce_bytes.len() != NONCE_LEN {
-        return Err(VaultError::Data("Invalid nonce length".to_string()));
+    if salt.len() != SALT_LEN || nonce_bytes.len() != NONCE_LEN {
+        return Err(VaultError::Data("Invalid salt or nonce length".into()));
     }
 
     let key = derive_key(password, &salt, file.kdf.m_cost, file.kdf.t_cost, file.kdf.p_cost)?;
     let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key.as_ref()));
-    let nonce = XNonce::from_slice(&nonce_bytes);
-    let aad = b"atlante-vault-v1";
-
     let plaintext = cipher
-        .decrypt(
-            nonce,
-            Payload {
-                msg: &ciphertext,
-                aad,
-            },
-        )
+        .decrypt(XNonce::from_slice(&nonce_bytes), Payload { msg: &ciphertext, aad: b"atlante-vault-v1" })
         .map_err(|_| VaultError::InvalidPassword)?;
-
-    let data: VaultData = serde_json::from_slice(&plaintext)
+    let data = serde_json::from_slice(&plaintext)
         .map_err(|e| VaultError::Data(format!("Vault data corrupted: {e}")))?;
-    Ok(data)
+    Ok((data, key))
 }
 
-fn read_vault_file(path: &PathBuf) -> VResult<VaultFile> {
+fn read_vault_file(path: &Path) -> VResult<VaultFile> {
     let content = fs::read_to_string(path)
         .map_err(|e| VaultError::Storage(format!("Could not read vault: {e}")))?;
-    let file: VaultFile = serde_json::from_str(&content)
-        .map_err(|e| VaultError::Data(format!("Vault file is invalid: {e}")))?;
-    Ok(file)
+    serde_json::from_str(&content)
+        .map_err(|e| VaultError::Data(format!("Vault file is invalid: {e}")))
 }
 
-fn write_vault_file(path: &PathBuf, file: &VaultFile) -> VResult<()> {
+fn write_vault_file(path: &Path, file: &VaultFile) -> VResult<()> {
     let content = serde_json::to_string_pretty(file)
         .map_err(|e| VaultError::Data(format!("Serialization failed: {e}")))?;
-    // Write atomically-ish: write temp then rename.
     let tmp = path.with_extension("enc.tmp");
     fs::write(&tmp, content)
         .map_err(|e| VaultError::Storage(format!("Could not write vault: {e}")))?;
@@ -265,25 +248,15 @@ fn write_vault_file(path: &PathBuf, file: &VaultFile) -> VResult<()> {
 }
 
 fn now_iso() -> String {
-    // Simple UTC timestamp without pulling in chrono.
     use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    // Format as ISO-like UTC manually.
-    // Days since epoch calculation.
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let days = secs / 86400;
     let time_of_day = secs % 86400;
-    let hours = time_of_day / 3600;
-    let minutes = (time_of_day % 3600) / 60;
-    let seconds = time_of_day % 60;
     let (year, month, day) = days_to_ymd(days as i64);
-    format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}Z")
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", time_of_day / 3600, (time_of_day % 3600) / 60, time_of_day % 60)
 }
 
 fn days_to_ymd(mut days: i64) -> (i64, i64, i64) {
-    // Civil calendar algorithm from Howard Hinnant (public domain).
     days += 719_468;
     let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
     let doe = days - era * 146_097;
@@ -293,42 +266,16 @@ fn days_to_ymd(mut days: i64) -> (i64, i64, i64) {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year, m, d)
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
 }
 
 fn default_categories() -> Vec<Category> {
     vec![
-        Category {
-            id: "cat-general".to_string(),
-            name: "General".to_string(),
-            color: "#5B8DEF".to_string(),
-            icon: "folder".to_string(),
-        },
-        Category {
-            id: "cat-email".to_string(),
-            name: "Email".to_string(),
-            color: "#4ECDC4".to_string(),
-            icon: "mail".to_string(),
-        },
-        Category {
-            id: "cat-banking".to_string(),
-            name: "Banking".to_string(),
-            color: "#45B07D".to_string(),
-            icon: "bank".to_string(),
-        },
-        Category {
-            id: "cat-social".to_string(),
-            name: "Social".to_string(),
-            color: "#E8A44A".to_string(),
-            icon: "people".to_string(),
-        },
-        Category {
-            id: "cat-work".to_string(),
-            name: "Work".to_string(),
-            color: "#9B7ED9".to_string(),
-            icon: "work".to_string(),
-        },
+        Category { id: "cat-general".into(), name: "General".into(), color: "#5B8DEF".into(), icon: "folder".into() },
+        Category { id: "cat-email".into(), name: "Email".into(), color: "#4ECDC4".into(), icon: "mail".into() },
+        Category { id: "cat-banking".into(), name: "Banking".into(), color: "#45B07D".into(), icon: "bank".into() },
+        Category { id: "cat-social".into(), name: "Social".into(), color: "#E8A44A".into(), icon: "people".into() },
+        Category { id: "cat-work".into(), name: "Work".into(), color: "#9B7ED9".into(), icon: "work".into() },
     ]
 }
 
@@ -337,60 +284,33 @@ fn vault_status(app: AppHandle, state: tauri::State<AppState>) -> VResult<VaultS
     let path = vault_path(&app)?;
     let exists = path.exists();
     let unlocked = state.session.lock().map_err(|_| VaultError::Storage("State lock poisoned".into()))?.key.is_some();
-    Ok(VaultStatus {
-        exists,
-        unlocked,
-        path: path.to_string_lossy().to_string(),
-    })
+    Ok(VaultStatus { exists, unlocked, path: path.to_string_lossy().to_string() })
 }
 
 #[tauri::command]
 fn create_vault(app: AppHandle, state: tauri::State<AppState>, password: String) -> VResult<VaultData> {
-    if password.chars().count() < 8 {
-        return Err(VaultError::WeakPassword);
-    }
+    if password.chars().count() < 8 { return Err(VaultError::WeakPassword); }
     let path = vault_path(&app)?;
-    if path.exists() {
-        return Err(VaultError::AlreadyExists);
-    }
-
+    if path.exists() { return Err(VaultError::AlreadyExists); }
     let now = now_iso();
     let data = VaultData {
-        categories: default_categories(),
-        entries: vec![],
-        meta: VaultMeta {
-            created_at: now.clone(),
-            updated_at: now,
-            version: 1,
-        },
+        categories: default_categories(), entries: vec![],
+        meta: VaultMeta { created_at: now.clone(), updated_at: now, version: 1 },
     };
-
-    let file = encrypt_vault(&data, &password)?;
+    let (file, key) = encrypt_vault(&data, &password)?;
     write_vault_file(&path, &file)?;
-
-    // Keep session unlocked with derived key.
-    let salt = B64.decode(&file.kdf.salt).map_err(|e| VaultError::Data(format!("Invalid salt: {e}")))?;
-    let key = derive_key(&password, &salt, file.kdf.m_cost, file.kdf.t_cost, file.kdf.p_cost)?;
-
     let mut session = state.session.lock().map_err(|_| VaultError::Storage("State lock poisoned".into()))?;
     session.key = Some(key);
     session.data = Some(data.clone());
-
     Ok(data)
 }
 
 #[tauri::command]
 fn unlock_vault(app: AppHandle, state: tauri::State<AppState>, password: String) -> VResult<VaultData> {
     let path = vault_path(&app)?;
-    if !path.exists() {
-        return Err(VaultError::NotFound);
-    }
+    if !path.exists() { return Err(VaultError::NotFound); }
     let file = read_vault_file(&path)?;
-    let data = decrypt_vault(&file, &password)?;
-
-    let salt = B64.decode(&file.kdf.salt).map_err(|e| VaultError::Data(format!("Invalid salt: {e}")))?;
-    let key = derive_key(&password, &salt, file.kdf.m_cost, file.kdf.t_cost, file.kdf.p_cost)?;
-
+    let (data, key) = decrypt_vault(&file, &password)?;
     let mut session = state.session.lock().map_err(|_| VaultError::Storage("State lock poisoned".into()))?;
     session.key = Some(key);
     session.data = Some(data.clone());
@@ -406,47 +326,26 @@ fn get_vault(state: tauri::State<AppState>) -> VResult<VaultData> {
 #[tauri::command]
 fn save_vault(app: AppHandle, state: tauri::State<AppState>, mut data: VaultData) -> VResult<()> {
     let path = vault_path(&app)?;
-
-    // Read existing file to preserve KDF params/salt (we keep the same derived key).
     let existing = read_vault_file(&path)?;
-    let salt_bytes = B64
-        .decode(&existing.kdf.salt)
+    let salt_bytes = B64.decode(&existing.kdf.salt)
         .map_err(|e| VaultError::Data(format!("Invalid salt: {e}")))?;
-
+    validate_kdf_params(existing.kdf.m_cost, existing.kdf.t_cost, existing.kdf.p_cost)?;
+    if salt_bytes.len() != SALT_LEN { return Err(VaultError::Data("Invalid salt length".into())); }
     let mut nonce_bytes = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce_bytes);
 
-    let mut session = state
-        .session
-        .lock()
-        .map_err(|_| VaultError::Storage("State lock poisoned".into()))?;
+    let mut session = state.session.lock().map_err(|_| VaultError::Storage("State lock poisoned".into()))?;
     let key = session.key.as_ref().ok_or(VaultError::Locked)?;
-
     data.meta.updated_at = now_iso();
-
     let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key.as_ref()));
-    let nonce = XNonce::from_slice(&nonce_bytes);
-    let aad = b"atlante-vault-v1";
     let plaintext = serde_json::to_vec(&data)
         .map_err(|e| VaultError::Data(format!("Serialization failed: {e}")))?;
-    let ciphertext = cipher
-        .encrypt(nonce, Payload { msg: &plaintext, aad })
-        .map_err(|_| VaultError::Crypto("Encryption failed".to_string()))?;
-
+    let ciphertext = cipher.encrypt(XNonce::from_slice(&nonce_bytes), Payload { msg: &plaintext, aad: b"atlante-vault-v1" })
+        .map_err(|_| VaultError::Crypto("Encryption failed".into()))?;
     let file = VaultFile {
         version: 1,
-        kdf: KdfParams {
-            alg: "argon2id".to_string(),
-            salt: B64.encode(&salt_bytes),
-            m_cost: existing.kdf.m_cost,
-            t_cost: existing.kdf.t_cost,
-            p_cost: existing.kdf.p_cost,
-        },
-        cipher: CipherParams {
-            alg: "xchacha20-poly1305".to_string(),
-            nonce: B64.encode(nonce_bytes),
-            ciphertext: B64.encode(ciphertext),
-        },
+        kdf: KdfParams { alg: "argon2id".into(), salt: B64.encode(&salt_bytes), m_cost: existing.kdf.m_cost, t_cost: existing.kdf.t_cost, p_cost: existing.kdf.p_cost },
+        cipher: CipherParams { alg: "xchacha20-poly1305".into(), nonce: B64.encode(nonce_bytes), ciphertext: B64.encode(ciphertext) },
     };
     write_vault_file(&path, &file)?;
     session.data = Some(data);
@@ -463,26 +362,15 @@ fn lock_vault(state: tauri::State<AppState>) -> VResult<()> {
 
 #[tauri::command]
 fn change_master_password(app: AppHandle, state: tauri::State<AppState>, current_password: String, new_password: String) -> VResult<()> {
-    if new_password.chars().count() < 8 {
-        return Err(VaultError::WeakPassword);
-    }
+    if new_password.chars().count() < 8 { return Err(VaultError::WeakPassword); }
     let path = vault_path(&app)?;
-    if !path.exists() {
-        return Err(VaultError::NotFound);
-    }
-    // Verify current password by decrypting.
+    if !path.exists() { return Err(VaultError::NotFound); }
     let file = read_vault_file(&path)?;
-    let data = decrypt_vault(&file, &current_password)?;
-
-    // Re-encrypt with new password (new salt).
-    let new_file = encrypt_vault(&data, &new_password)?;
+    let (data, _old_key) = decrypt_vault(&file, &current_password)?;
+    let (new_file, new_key) = encrypt_vault(&data, &new_password)?;
     write_vault_file(&path, &new_file)?;
-
-    // Update session key.
-    let salt = B64.decode(&new_file.kdf.salt).map_err(|e| VaultError::Data(format!("Invalid salt: {e}")))?;
-    let key = derive_key(&new_password, &salt, new_file.kdf.m_cost, new_file.kdf.t_cost, new_file.kdf.p_cost)?;
     let mut session = state.session.lock().map_err(|_| VaultError::Storage("State lock poisoned".into()))?;
-    session.key = Some(key);
+    session.key = Some(new_key);
     session.data = Some(data);
     Ok(())
 }
@@ -501,50 +389,27 @@ struct PasswordOptions {
 fn generate_password(options: PasswordOptions) -> VResult<String> {
     let length = options.length.clamp(6, 128);
     let mut pool: Vec<u8> = Vec::new();
-    if options.uppercase { pool.extend(b"ABCDEFGHJKLMNPQRSTUVWXYZ"); } // no ambiguous I/O
-    if options.lowercase { pool.extend(b"abcdefghijkmnopqrstuvwxyz"); } // no l
-    if options.numbers { pool.extend(b"23456789"); } // no 0/1
+    if options.uppercase { pool.extend(b"ABCDEFGHJKLMNPQRSTUVWXYZ"); }
+    if options.lowercase { pool.extend(b"abcdefghijkmnopqrstuvwxyz"); }
+    if options.numbers { pool.extend(b"23456789"); }
     if options.symbols { pool.extend(b"!@#$%^&*()-_=+[]{}:,.?"); }
-    if pool.is_empty() {
-        return Err(VaultError::Data("Select at least one character type".into()));
-    }
-
-    let mut rng = OsRng;
+    if pool.is_empty() { return Err(VaultError::Data("Select at least one character type".into())); }
     let mut out = Vec::with_capacity(length);
-    for _ in 0..length {
-        let idx = (rng.next_u32() as usize) % pool.len();
-        out.push(pool[idx]);
-    }
-
-    // Ensure at least one of each selected class is present.
+    for _ in 0..length { out.push(pool[(OsRng.next_u32() as usize) % pool.len()]); }
     let mut password = String::from_utf8(out).map_err(|_| VaultError::Crypto("Password generation failed".into()))?;
-    fn replace_at(s: &str, idx: usize, ch: u8) -> String {
-        let mut bytes = s.as_bytes().to_vec();
-        if idx < bytes.len() { bytes[idx] = ch; }
-        String::from_utf8(bytes).unwrap_or_else(|_| s.to_string())
-    }
-    let mut required: Vec<u8> = Vec::new();
-    let pick = |chars: &[u8]| -> u8 {
-        let idx = (OsRng.next_u32() as usize) % chars.len();
-        chars[idx]
-    };
+    let pick = |chars: &[u8]| -> u8 { chars[(OsRng.next_u32() as usize) % chars.len()] };
+    let mut required = Vec::new();
     if options.uppercase { required.push(pick(b"ABCDEFGHJKLMNPQRSTUVWXYZ")); }
     if options.lowercase { required.push(pick(b"abcdefghijkmnopqrstuvwxyz")); }
     if options.numbers { required.push(pick(b"23456789")); }
     if options.symbols { required.push(pick(b"!@#$%^&*()-_=+[]{}:,.?")); }
-    // Place required chars at random positions.
     let mut positions: Vec<usize> = (0..length).collect();
-    // simple shuffle
-    for i in (1..positions.len()).rev() {
-        let j = (OsRng.next_u32() as usize) % (i + 1);
-        positions.swap(i, j);
-    }
+    for i in (1..positions.len()).rev() { positions.swap(i, (OsRng.next_u32() as usize) % (i + 1)); }
+    let mut bytes = password.into_bytes();
     for (i, ch) in required.into_iter().enumerate() {
-        if i < positions.len() {
-            password = replace_at(&password, positions[i], ch);
-        }
+        if i < positions.len() { bytes[positions[i]] = ch; }
     }
-
+    password = String::from_utf8(bytes).map_err(|_| VaultError::Crypto("Password generation failed".into()))?;
     Ok(password)
 }
 
@@ -554,23 +419,13 @@ pub fn run() {
         .manage(AppState::default())
         .setup(|app| {
             if cfg!(debug_assertions) {
-                app.handle().plugin(
-                    tauri_plugin_log::Builder::default()
-                        .level(log::LevelFilter::Info)
-                        .build(),
-                )?;
+                app.handle().plugin(tauri_plugin_log::Builder::default().level(log::LevelFilter::Info).build())?;
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            vault_status,
-            create_vault,
-            unlock_vault,
-            get_vault,
-            save_vault,
-            lock_vault,
-            change_master_password,
-            generate_password,
+            vault_status, create_vault, unlock_vault, get_vault, save_vault, lock_vault,
+            change_master_password, generate_password,
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
