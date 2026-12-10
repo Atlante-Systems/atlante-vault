@@ -614,10 +614,9 @@ async function refreshGeneratedPassword() {
   }
 }
 
-async function persistVault(): Promise<boolean> {
-  if (!state.vault) return false;
+async function persistVault(vault: VaultData): Promise<boolean> {
   try {
-    await api.saveVault(state.vault);
+    await api.saveVault(vault);
     return true;
   } catch (err) {
     toast(String(err), "error");
@@ -625,7 +624,7 @@ async function persistVault(): Promise<boolean> {
   }
 }
 
-function upsertEntryFromModal(mode: "create" | "edit", entryId?: string) {
+async function upsertEntryFromModal(mode: "create" | "edit", entryId?: string) {
   const title = (document.getElementById("f-title") as HTMLInputElement).value.trim();
   const username = (document.getElementById("f-username") as HTMLInputElement).value;
   const password = (document.getElementById("f-password") as HTMLInputElement).value;
@@ -633,69 +632,99 @@ function upsertEntryFromModal(mode: "create" | "edit", entryId?: string) {
   const notes = (document.getElementById("f-notes") as HTMLTextAreaElement).value;
   const categoryId = (document.getElementById("f-category") as HTMLSelectElement).value;
   const err = document.getElementById("entry-form-error") as HTMLElement;
-  if (!title) { err.textContent = "A title is required (for example: “Gmail”, “Bank”, “GitHub”)."; return; }
+  if (!title) { err.textContent = "A title is required (for example: \"Gmail\", \"Bank\", \"GitHub\")."; return; }
   if (!state.vault) return;
+
+  const saveBtn = document.getElementById("btn-save-entry") as HTMLButtonElement | null;
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = "Saving..."; }
+
   const now = nowIso();
+  const next: VaultData = structuredClone(state.vault);
   if (mode === "create") {
     const entry: VaultEntry = { id: uid(), title, username, password, url, notes, categoryId, createdAt: now, updatedAt: now };
-    state.vault.entries.push(entry);
+    next.entries.push(entry);
+    const ok = await persistVault(next);
+    if (!ok) { if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "Save login"; } return; }
+    state.vault = next;
     state.selectedEntryId = entry.id;
+    state.modal = null;
+    state.revealPassword = false;
+    toast("Login saved.", "success");
+    render();
   } else {
-    const e = state.vault.entries.find((x) => x.id === entryId);
-    if (!e) return;
+    const e = next.entries.find((x) => x.id === entryId);
+    if (!e) { if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "Save changes"; } return; }
     e.title = title; e.username = username; e.password = password; e.url = url; e.notes = notes; e.categoryId = categoryId; e.updatedAt = now;
+    const ok = await persistVault(next);
+    if (!ok) { if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "Save changes"; } return; }
+    state.vault = next;
     state.selectedEntryId = e.id;
+    state.modal = null;
+    state.revealPassword = false;
+    toast("Changes saved.", "success");
+    render();
   }
-  persistVault().then((ok) => {
-    if (ok) {
-      state.modal = null;
-      state.revealPassword = false;
-      toast(mode === "create" ? "Login saved." : "Changes saved.", "success");
-      render();
-    }
-  });
 }
 
-function deleteEntry(entryId: string) {
+async function deleteEntry(entryId: string) {
   if (!state.vault) return;
-  state.vault.entries = state.vault.entries.filter((e) => e.id !== entryId);
+  const btn = document.getElementById("btn-confirm-delete-entry") as HTMLButtonElement | null;
+  if (btn) { btn.disabled = true; btn.textContent = "Deleting..."; }
+  const next: VaultData = structuredClone(state.vault);
+  next.entries = next.entries.filter((e) => e.id !== entryId);
+  const ok = await persistVault(next);
+  if (!ok) { if (btn) { btn.disabled = false; btn.textContent = "Delete login"; } return; }
+  state.vault = next;
   if (state.selectedEntryId === entryId) state.selectedEntryId = null;
-  persistVault().then((ok) => {
-    if (ok) { state.modal = null; toast("Login deleted.", "success"); render(); }
-  });
+  state.modal = null;
+  toast("Login deleted.", "success");
+  render();
 }
 
-function upsertCategoryFromModal(mode: "create" | "edit", existing?: Category) {
+async function upsertCategoryFromModal(mode: "create" | "edit", existing?: Category) {
   const name = (document.getElementById("c-name") as HTMLInputElement).value.trim();
   const color = (document.getElementById("c-color") as HTMLInputElement).value;
   const err = document.getElementById("cat-form-error") as HTMLElement;
   if (!name) { err.textContent = "Category name is required."; return; }
   if (!state.vault) return;
+
+  const btn = document.getElementById("btn-save-category") as HTMLButtonElement | null;
+  if (btn) { btn.disabled = true; btn.textContent = "Saving..."; }
+
+  const next: VaultData = structuredClone(state.vault);
   if (mode === "create") {
     const cat: Category = { id: uid(), name, color, icon: "folder" };
-    state.vault.categories.push(cat);
+    next.categories.push(cat);
   } else if (existing) {
-    const c = state.vault.categories.find((x) => x.id === existing.id);
-    if (!c) return;
+    const c = next.categories.find((x) => x.id === existing.id);
+    if (!c) { if (btn) { btn.disabled = false; btn.textContent = "Save changes"; } return; }
     c.name = name; c.color = color;
   }
-  persistVault().then((ok) => {
-    if (ok) { state.modal = null; toast(mode === "create" ? "Category created." : "Category updated.", "success"); render(); }
-  });
+  const ok = await persistVault(next);
+  if (!ok) { if (btn) { btn.disabled = false; btn.textContent = mode === "create" ? "Create category" : "Save changes"; } return; }
+  state.vault = next;
+  state.modal = null;
+  toast(mode === "create" ? "Category created." : "Category updated.", "success");
+  render();
 }
 
-function deleteCategory(cat: Category) {
+async function deleteCategory(cat: Category) {
   if (!state.vault) return;
+  const btn = document.getElementById("btn-confirm-delete-category") as HTMLButtonElement | null;
+  if (btn) { btn.disabled = true; btn.textContent = "Deleting..."; }
+  const next: VaultData = structuredClone(state.vault);
   // Move entries to uncategorized.
-  state.vault.entries.forEach((e) => { if (e.categoryId === cat.id) e.categoryId = ""; });
-  state.vault.categories = state.vault.categories.filter((c) => c.id !== cat.id);
+  next.entries.forEach((e) => { if (e.categoryId === cat.id) e.categoryId = ""; });
+  next.categories = next.categories.filter((c) => c.id !== cat.id);
+  const ok = await persistVault(next);
+  if (!ok) { if (btn) { btn.disabled = false; btn.textContent = "Delete category"; } return; }
+  state.vault = next;
   if (state.selectedCategoryId === cat.id) state.selectedCategoryId = "all";
-  persistVault().then((ok) => {
-    if (ok) { state.modal = null; toast("Category deleted. Its logins were moved to Uncategorized.", "success"); render(); }
-  });
+  state.modal = null;
+  toast("Category deleted. Its logins were moved to Uncategorized.", "success");
+  render();
 }
 
-/* ─────────────────────────── Modal ─────────────────────────── */
 function renderModal() {
   const existing = document.querySelector(".modal-overlay");
   if (existing) existing.remove();
