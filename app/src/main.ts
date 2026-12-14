@@ -4,6 +4,7 @@ import type { VaultData, VaultEntry, Category, VaultStatus, PasswordOptions } fr
 
 /* ─────────────────────────── State ─────────────────────────── */
 type View = "loading" | "setup" | "unlock" | "vault";
+type ThemePref = "system" | "light" | "dark";
 
 type ModalState =
   | { kind: "entry"; mode: "create" | "edit"; entryId?: string }
@@ -27,6 +28,24 @@ interface AppState {
   revealPassword: boolean;
   genOptions: PasswordOptions;
   genResult: string;
+  theme: ThemePref;
+}
+
+const THEME_KEY = "atlante-theme";
+const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
+
+function readThemePref(): ThemePref {
+  const saved = localStorage.getItem(THEME_KEY);
+  return saved === "light" || saved === "dark" || saved === "system" ? saved : "system";
+}
+function resolvedTheme(pref: ThemePref): "light" | "dark" {
+  if (pref === "system") return systemDark.matches ? "dark" : "light";
+  return pref;
+}
+function applyTheme(pref: ThemePref) {
+  const resolved = resolvedTheme(pref);
+  document.documentElement.dataset.theme = resolved;
+  document.documentElement.style.colorScheme = resolved;
 }
 
 const state: AppState = {
@@ -42,7 +61,13 @@ const state: AppState = {
   revealPassword: false,
   genOptions: { length: 20, uppercase: true, lowercase: true, numbers: true, symbols: true },
   genResult: "",
+  theme: readThemePref(),
 };
+
+applyTheme(state.theme);
+systemDark.addEventListener("change", () => {
+  if (state.theme === "system") applyTheme("system");
+});
 
 const app = document.getElementById("app")!;
 
@@ -894,6 +919,17 @@ function renderModal() {
           </div>
           <div class="settings-row">
             <div>
+              <div class="settings-label">Appearance</div>
+              <div class="muted settings-value">Choose a light or dark theme, or match your system.</div>
+            </div>
+            <div class="theme-options" role="group" aria-label="Theme">
+              <button class="theme-option${state.theme === "light" ? " active" : ""}" data-theme-choice="light" aria-pressed="${state.theme === "light"}">Light</button>
+              <button class="theme-option${state.theme === "dark" ? " active" : ""}" data-theme-choice="dark" aria-pressed="${state.theme === "dark"}">Dark</button>
+              <button class="theme-option${state.theme === "system" ? " active" : ""}" data-theme-choice="system" aria-pressed="${state.theme === "system"}">System</button>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div>
               <div class="settings-label">Master password</div>
               <div class="muted settings-value">Change the password used to unlock this vault.</div>
             </div>
@@ -1060,6 +1096,15 @@ function bindModal() {
   if (m.kind === "settings") {
     document.getElementById("btn-open-change-password")?.addEventListener("click", () => {
       state.modal = { kind: "change-password" }; render();
+    });
+    document.querySelectorAll<HTMLElement>("[data-theme-choice]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const choice = el.dataset.themeChoice as ThemePref;
+        state.theme = choice;
+        localStorage.setItem(THEME_KEY, choice);
+        applyTheme(choice);
+        render();
+      });
     });
   }
 

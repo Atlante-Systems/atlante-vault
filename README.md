@@ -15,6 +15,7 @@ It is designed to keep your credentials **on your device**, with **no cloud sync
 - **Organize with categories** — group logins into categories (e.g. Personal, Work, Banking) for easy finding. Create, rename, recolor, and delete categories.
 - **Password generator** — generate strong passwords locally with configurable length and character sets (uppercase, lowercase, numbers, symbols).
 - **Easy to use** — clean, readable UI with search, one-click copy, show/hide password, and clear details.
+- **Light & dark themes** — choose a light or dark appearance, or match your system.
 - **Desktop app** — built with [Tauri](https://tauri.app/) (Rust backend) and a lightweight TypeScript frontend.
 
 ## Security model (at a glance)
