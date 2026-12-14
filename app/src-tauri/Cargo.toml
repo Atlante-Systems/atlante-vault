@@ -1,6 +1,6 @@
 [package]
 name = "atlante-vault"
-version = "0.1.0"
+version = "0.1.1"
 description = "Atlante Vault - a local-first password manager and generator"
 authors = ["Atlante Systems"]
 license = "MIT"
